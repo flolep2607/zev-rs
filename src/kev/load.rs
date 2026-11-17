@@ -7,7 +7,7 @@
 //! - decider_config.json: decider (and its fine-tunes);
 //! - jevk5_config.json: JevK5.
 
-use super::entrant::{Decider, Entrant, Intern, JevK5, Winnow};
+use super::entrant::{Decider, Embedder, Entrant, Intern, JevK5, Winnow};
 use super::model::{read_json, Model};
 use super::readout::{LabelHead, PointerHead, Readout};
 use super::serve::{spawn, Opts, Served};
@@ -95,6 +95,7 @@ fn download(repo: &str, rev: &str, root: &Path) -> Res<PathBuf> {
         .iter()
         .any(|x| f.ends_with(x)))
             || (f.starts_with("gguf/") && f.ends_with("Q8_0.gguf"))
+            || f.ends_with("_Pooling/config.json") // sentence-transformers pooling (embedding models)
     };
     for s in info["siblings"].as_array().into_iter().flatten() {
         let f = s["rfilename"].as_str().unwrap_or("");
@@ -248,8 +249,27 @@ pub fn load(spec: &str, o: &LoadOpts) -> Res<Served> {
                 card,
             )
         }
+    } else if embedding(&dir)? {
+        // never KEV_W8: the embeddings stay comparable with the bf16 reference whatever the decision models run in
+        for &d in &o.devices {
+            let m = Model::load_w8(&dir, None, o.dtype, &device(d)?, false)?;
+            workers.push((m, Readout::Hidden));
+        }
+        let hidden = workers.first().map_or(0, |(m, _)| m.hidden);
+        let max_len = EMBED_MAX_LEN.min(o.serve.pass_tokens);
+        let card = json!({"description": "embeddings (last-token pooling, L2-normalized) on /v1/embeddings, Candle backend",
+                          "backend": "candle", "dtype": dtype, "dimensions": hidden, "max_len": max_len});
+        (
+            Entrant::Embed(Embedder {
+                tok: tokenizer(&dir)?,
+                hidden,
+                max_len,
+            }),
+            Vec::new(),
+            card,
+        )
     } else {
-        return Err(format!("{}: cannot tell the model family (no head.pt, decider_config.json or jevk5_config.json)", dir.display()).into());
+        return Err(format!("{}: cannot tell the model family (no head.pt, decider_config.json, jevk5_config.json or sentence-transformers modules.json)", dir.display()).into());
     };
     names.push(spec.to_string());
     eprintln!(
@@ -259,6 +279,33 @@ pub fn load(spec: &str, o: &LoadOpts) -> Res<Served> {
         t0.elapsed().as_secs_f64()
     );
     Ok(spawn(workers, entrant, names, o.serve.clone(), card))
+}
+
+/// Longest embedding input, tokens. ponytail: fixed; the vLLM deploy it replaces capped at 4096.
+const EMBED_MAX_LEN: usize = 8192;
+
+/// A sentence-transformers checkpoint (modules.json) is an embedding model; only last-token pooling is served (an error
+/// for any other, rather than wrong vectors).
+fn embedding(dir: &Path) -> Res<bool> {
+    let Ok(mods) = read_json(&dir.join("modules.json")) else {
+        return Ok(false);
+    };
+    let pool = mods
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["type"].as_str().is_some_and(|t| t.ends_with("Pooling")))
+        .and_then(|m| m["path"].as_str())
+        .ok_or_else(|| format!("{}: modules.json has no Pooling module", dir.display()))?;
+    let cfg = read_json(&dir.join(pool).join("config.json"))?;
+    if cfg["pooling_mode_lasttoken"].as_bool() != Some(true) {
+        return Err(format!(
+            "{}: only last-token pooling is served, not {cfg}",
+            dir.display()
+        )
+        .into());
+    }
+    Ok(true)
 }
 
 /// A Kev checkpoint (a pointer head next to an adapter): the base the head was trained on, as a spec and a local dir.

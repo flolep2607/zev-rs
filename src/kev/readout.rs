@@ -110,12 +110,19 @@ pub struct LabelHead {
 pub enum Readout {
     Pointer(PointerHead),
     Labels(LabelHead),
+    /// The picked hidden state itself (one pick per row): an embedding, pooled at the row's last token.
+    Hidden,
 }
 
 impl Readout {
     /// Per row, per question group: the pointer head's probabilities, or each slot's label logits.
     pub fn run(&self, m: &Model, x: &Tensor, rows: &[&RowSpec]) -> Result<Vec<Vec<Vec<f64>>>> {
         match self {
+            Readout::Hidden => Ok(x
+                .to_vec2::<f32>()?
+                .into_iter()
+                .map(|h| vec![h.into_iter().map(f64::from).collect()])
+                .collect()),
             Readout::Pointer(h) => {
                 let ks: Vec<usize> = rows.iter().map(|r| r.picks.len() - 1).collect();
                 Ok(h.probs(x, &ks)?.into_iter().map(|p| vec![p]).collect())

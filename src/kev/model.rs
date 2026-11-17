@@ -784,6 +784,18 @@ fn rope_as(cfg: &Value, layer_type: &str, hd: usize, dev: &Device, ggml: bool) -
 impl Model {
     /// Load a backbone from its checkpoint dir (config.json + shards), with an optional LoRA merged in.
     pub fn load(base_dir: &Path, lora_dir: Option<&Path>, dt: DType, dev: &Device) -> Result<Self> {
+        Self::load_w8(base_dir, lora_dir, dt, dev, true)
+    }
+
+    /// `load`, with `w8: false` keeping the weights in `dt` whatever KEV_W8 says (an embedding model served beside Kev
+    /// stays bit-comparable with its bf16 reference).
+    pub fn load_w8(
+        base_dir: &Path,
+        lora_dir: Option<&Path>,
+        dt: DType,
+        dev: &Device,
+        w8: bool,
+    ) -> Result<Self> {
         let full = read_json(&base_dir.join("config.json"))?;
         let cfg = full.get("text_config").cloned().unwrap_or(full.clone());
         let mt = cfg["model_type"]
@@ -802,7 +814,7 @@ impl Model {
             other => candle_core::bail!("unsupported model_type {other:?}"),
         };
         let merged = ld.finish()?;
-        if let Some(mode) = kernels::w8_mode() {
+        if let Some(mode) = kernels::w8_mode().filter(|_| w8) {
             if dt != DType::BF16 {
                 candle_core::bail!("KEV_W8 needs --dtype bf16");
             }

@@ -49,11 +49,13 @@ pub enum Entrant {
     JevK5(JevK5),
     Intern(Intern),
     Winnow(Winnow),
+    Embed(Embedder),
 }
 
 impl Entrant {
     pub fn tokenizer(&self) -> &Tokenizer {
         match self {
+            Entrant::Embed(e) => &e.tok,
             Entrant::Kev(e) => &e.tok,
             Entrant::Decider(d) => &d.tok,
             Entrant::JevK5(j) => &j.tok,
@@ -70,7 +72,139 @@ impl Entrant {
             Entrant::JevK5(j) => j.answer(m, req).await,
             Entrant::Intern(i) => i.answer(m, req).await,
             Entrant::Winnow(w) => w.answer(m, req).await,
+            Entrant::Embed(_) => Err(bad("an embedding model answers on /v1/embeddings")),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// embeddings
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A sentence-transformers checkpoint with last-token pooling (Qwen3-Embedding): each input is tokenized as is (the
+/// tokenizer appends <|endoftext|>), its final-norm hidden state at the last token is the embedding, cut to
+/// `dimensions` (Matryoshka) and L2-normalized, as vLLM's pooling runner serves it. Instructions ("Instruct: ...\nQuery:")
+/// are the caller's to prepend, as with vLLM.
+pub struct Embedder {
+    pub tok: Tokenizer,
+    pub hidden: usize,
+    /// longest input, tokens (the deployment it replaces ran --max-model-len=4096)
+    pub max_len: usize,
+}
+
+impl Embedder {
+    pub async fn embed(&self, m: &Served, req: &Value) -> Result<Value, HttpErr> {
+        let texts: Vec<&str> = match req.get("input") {
+            Some(Value::String(s)) => vec![s.as_str()],
+            Some(Value::Array(a)) if !a.is_empty() => a
+                .iter()
+                .map(|v| v.as_str().ok_or("input: a string or a list of strings"))
+                .collect::<Result<_, _>>()
+                .map_err(bad)?,
+            _ => return Err(bad("input: a string or a non-empty list of strings")),
+        };
+        let dims = match req.get("dimensions") {
+            None | Some(Value::Null) => self.hidden,
+            Some(d) => match d.as_u64() {
+                Some(d) if d >= 1 && d as usize <= self.hidden => d as usize,
+                _ => return Err(bad(format!("dimensions: 1..={}", self.hidden))),
+            },
+        };
+        let b64 = match req.get("encoding_format").and_then(Value::as_str) {
+            None | Some("float") => false,
+            Some("base64") => true,
+            Some(f) => return Err(bad(format!("encoding_format {f:?}: float or base64"))),
+        };
+        let mut rows = Vec::with_capacity(texts.len());
+        for (i, t) in texts.iter().enumerate() {
+            let ids = self
+                .tok
+                .encode(*t, true)
+                .map_err(|e| bad(e.to_string()))?
+                .get_ids()
+                .to_vec();
+            if ids.len() > self.max_len {
+                return Err(bad(format!(
+                    "input[{i}] is {} tokens, longer than this model's {} limit",
+                    ids.len(),
+                    self.max_len
+                )));
+            }
+            rows.push(RowSpec {
+                picks: vec![ids.len() - 1],
+                ids,
+                labels: Vec::new(),
+            });
+        }
+        let tokens: usize = rows.iter().map(|r| r.ids.len()).sum();
+        // one job per pass budget, so a 2048-input request never runs as one oversized pass beside Kev
+        let mut jobs: Vec<(Vec<u32>, Vec<RowSpec>)> = Vec::new();
+        let mut fill = 0;
+        for r in rows {
+            if jobs.is_empty() || fill + r.ids.len() > m.pass_tokens {
+                jobs.push((Vec::new(), Vec::new()));
+                fill = 0;
+            }
+            fill += r.ids.len();
+            jobs.last_mut().unwrap().1.push(r);
+        }
+        let out = m.run_many(jobs).await?;
+        let data: Vec<Value> = out
+            .into_iter()
+            .flat_map(|(o, _)| o)
+            .enumerate()
+            .map(|(i, row)| {
+                let v = normalized(&row[0][..dims]);
+                let emb = if b64 { json!(base64_f32(&v)) } else { json!(v) };
+                json!({"object": "embedding", "index": i, "embedding": emb})
+            })
+            .collect();
+        let model = req.get("model").and_then(Value::as_str).unwrap_or("");
+        Ok(json!({"object": "list", "data": data, "model": model,
+                  "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}))
+    }
+}
+
+/// x / |x|, in f32 as the reference returns it.
+fn normalized(x: &[f64]) -> Vec<f32> {
+    let n = x.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+    x.iter().map(|v| (v / n) as f32).collect()
+}
+
+/// OpenAI's base64 embedding: the little-endian f32 bytes, standard alphabet, padded.
+fn base64_f32(v: &[f32]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            s.push(if k <= c.len() {
+                A[(n >> (18 - 6 * k) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod embed_tests {
+    use super::*;
+
+    #[test]
+    fn test_base64_f32() {
+        // struct.pack('<2f', 1.0, -2.5) -> base64 'AACAPwAAIMA='
+        assert_eq!(base64_f32(&[1.0, -2.5]), "AACAPwAAIMA=");
+        assert_eq!(base64_f32(&[0.0]), "AAAAAA==");
+    }
+
+    #[test]
+    fn test_normalized() {
+        assert_eq!(normalized(&[3.0, 4.0]), vec![0.6, 0.8]);
     }
 }
 

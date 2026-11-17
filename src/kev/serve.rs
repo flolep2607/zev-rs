@@ -374,6 +374,8 @@ pub struct Served {
     pub names: Vec<String>,
     pub entrant: Entrant,
     pub card: Value,
+    /// token budget of one pass, so an entrant can split a big request into jobs that each fit one
+    pub pass_tokens: usize,
     tx: mpsc::SyncSender<Job>,
     health: Arc<Health>,
 }
@@ -385,34 +387,54 @@ impl Served {
         state: Vec<u32>,
         rows: Vec<RowSpec>,
     ) -> std::result::Result<(Outputs, f64), (StatusCode, String)> {
+        let mut r = self.run_many(vec![(state, rows)]).await?;
+        Ok(r.pop().expect("one job, one result"))
+    }
+
+    /// Queue several jobs of one request at once (the workers can take them into the same or parallel passes); -> each
+    /// job's outputs and pass time, in order. One request in flight however many jobs.
+    pub async fn run_many(
+        &self,
+        jobs: Vec<(Vec<u32>, Vec<RowSpec>)>,
+    ) -> std::result::Result<Vec<(Outputs, f64)>, (StatusCode, String)> {
         self.health.in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight = Counted(&self.health.in_flight);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .try_send(Job {
-                state,
-                rows,
-                reply: tx,
-                queued: Instant::now(),
-            })
-            .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "inference queue saturated; please retry shortly".to_string(),
-                ),
-                mpsc::TrySendError::Disconnected(_) => (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "model thread stopped".to_string(),
-                ),
-            })?;
-        rx.await
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "model thread dropped the request".to_string(),
-                )
-            })?
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+        let mut rxs = Vec::with_capacity(jobs.len());
+        for (state, rows) in jobs {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.tx
+                .try_send(Job {
+                    state,
+                    rows,
+                    reply: tx,
+                    queued: Instant::now(),
+                })
+                .map_err(|e| match e {
+                    mpsc::TrySendError::Full(_) => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "inference queue saturated; please retry shortly".to_string(),
+                    ),
+                    mpsc::TrySendError::Disconnected(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "model thread stopped".to_string(),
+                    ),
+                })?;
+            rxs.push(rx);
+        }
+        let mut out = Vec::with_capacity(rxs.len());
+        for rx in rxs {
+            out.push(
+                rx.await
+                    .map_err(|_| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "model thread dropped the request".to_string(),
+                        )
+                    })?
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
+            );
+        }
+        Ok(out)
     }
 }
 
@@ -427,6 +449,7 @@ pub fn spawn(
     let (tx, rx) = mpsc::sync_channel::<Job>(MAX_QUEUE_DEPTH);
     let rx = Arc::new(Mutex::new(rx));
     let health = Arc::new(Health::default());
+    let pass_tokens = opts.pass_tokens;
     for (i, (m, readout)) in workers.into_iter().enumerate() {
         let (rx, opts, health) = (rx.clone(), opts.clone(), health.clone());
         std::thread::Builder::new()
@@ -449,6 +472,7 @@ pub fn spawn(
         names,
         entrant,
         card,
+        pass_tokens,
         tx,
         health,
     }
@@ -523,7 +547,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn systemone(State(s): State<AppState>, headers: HeaderMap, body: String) -> Reply {
+/// The bearer key check and the JSON body, shared by the request routes.
+fn admit(
+    s: &AppState,
+    headers: &HeaderMap,
+    body: &str,
+) -> std::result::Result<Value, (StatusCode, Json<Value>)> {
     if let Some(key) = &s.api_key {
         let got = headers
             .get("authorization")
@@ -538,19 +567,63 @@ async fn systemone(State(s): State<AppState>, headers: HeaderMap, body: String) 
             ));
         }
     }
-    let req: Value = serde_json::from_str(&body).map_err(|e| {
+    serde_json::from_str(body).map_err(|e| {
         s.refused[1].fetch_add(1, Ordering::Relaxed);
         err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
-    })?;
-    // `model` selects a served model by name; any other name (e.g. the harness's "jev-latest") gets the first one
+    })
+}
+
+async fn systemone(State(s): State<AppState>, headers: HeaderMap, body: String) -> Reply {
+    let req = admit(&s, &headers, &body)?;
+    // `model` selects a served model by name; any other name (e.g. the harness's "jev-latest") gets the first decision
+    // model (never an embedding model)
     let name = req.get("model").and_then(Value::as_str).unwrap_or("");
+    let decides = |m: &&Served| !matches!(m.entrant, Entrant::Embed(_));
     let m = s
         .models
         .iter()
+        .filter(decides)
         .find(|m| m.names.iter().any(|n| n == name))
-        .unwrap_or(&s.models[0]);
+        .or_else(|| s.models.iter().find(decides))
+        .ok_or_else(|| {
+            err(
+                StatusCode::NOT_FOUND,
+                "no decision model served here; see /v1/embeddings",
+            )
+        })?;
+    timed(m, m.entrant.answer(m, &req)).await
+}
+
+/// OpenAI /v1/embeddings on the served embedding model named by `model` (no fallback: a decision model's hidden
+/// states are not embeddings).
+async fn embeddings(State(s): State<AppState>, headers: HeaderMap, body: String) -> Reply {
+    let req = admit(&s, &headers, &body)?;
+    let name = req.get("model").and_then(Value::as_str).unwrap_or("");
+    let embedders = || {
+        s.models.iter().filter_map(|m| match &m.entrant {
+            Entrant::Embed(e) => Some((m, e)),
+            _ => None,
+        })
+    };
+    let Some((m, e)) = embedders().find(|(m, _)| m.names.iter().any(|n| n == name)) else {
+        let have: Vec<&String> = embedders().flat_map(|(m, _)| &m.names).collect();
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "model {name:?} is not an embedding model served here (embedding models: {have:?})"
+            ),
+        ));
+    };
+    timed(m, e.embed(m, &req)).await
+}
+
+/// Run one request's answer and count it in /metrics.
+async fn timed(
+    m: &Served,
+    answer: impl std::future::Future<Output = std::result::Result<Value, (StatusCode, String)>>,
+) -> Reply {
     let t0 = Instant::now();
-    let r = m.entrant.answer(m, &req).await;
+    let r = answer.await;
     let code = r.as_ref().map_or_else(|(c, _)| *c, |_| StatusCode::OK);
     m.health.requests[outcome(code)].fetch_add(1, Ordering::Relaxed);
     m.health
@@ -745,6 +818,11 @@ pub fn router(models: Vec<Served>) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/models", get(list_models))
         .route("/v1/systemone", post(systemone))
+        // OpenAI clients batch up to 2048 inputs per call: allow a bigger body here than a decision request
+        .route(
+            "/v1/embeddings",
+            post(embeddings).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(s)
 }
