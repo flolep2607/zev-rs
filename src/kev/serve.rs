@@ -530,6 +530,8 @@ async fn health(State(s): State<AppState>) -> (StatusCode, Json<Value>) {
 pub struct AppState {
     models: Arc<Vec<Served>>,
     api_key: Option<String>,
+    /// KEV_EMBED_OPEN=1: /v1/embeddings skips the key, as the vLLM embedding server it replaces did; the kev routes keep it.
+    embed_open: bool,
     /// requests turned away before a model is chosen: [bad or missing API key, unparsable JSON]
     refused: Arc<[AtomicU64; 2]>,
 }
@@ -552,8 +554,9 @@ fn admit(
     s: &AppState,
     headers: &HeaderMap,
     body: &str,
+    keyed: bool,
 ) -> std::result::Result<Value, (StatusCode, Json<Value>)> {
-    if let Some(key) = &s.api_key {
+    if let Some(key) = s.api_key.as_ref().filter(|_| keyed) {
         let got = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
@@ -574,7 +577,7 @@ fn admit(
 }
 
 async fn systemone(State(s): State<AppState>, headers: HeaderMap, body: String) -> Reply {
-    let req = admit(&s, &headers, &body)?;
+    let req = admit(&s, &headers, &body, true)?;
     // `model` selects a served model by name; any other name (e.g. the harness's "jev-latest") gets the first decision
     // model (never an embedding model)
     let name = req.get("model").and_then(Value::as_str).unwrap_or("");
@@ -597,7 +600,7 @@ async fn systemone(State(s): State<AppState>, headers: HeaderMap, body: String) 
 /// OpenAI /v1/embeddings on the served embedding model named by `model` (no fallback: a decision model's hidden
 /// states are not embeddings).
 async fn embeddings(State(s): State<AppState>, headers: HeaderMap, body: String) -> Reply {
-    let req = admit(&s, &headers, &body)?;
+    let req = admit(&s, &headers, &body, !s.embed_open)?;
     let name = req.get("model").and_then(Value::as_str).unwrap_or("");
     let embedders = || {
         s.models.iter().filter_map(|m| match &m.entrant {
@@ -811,6 +814,7 @@ pub fn router(models: Vec<Served>) -> Router {
     let s = AppState {
         models: Arc::new(models),
         api_key: std::env::var("KEV_API_KEY").ok().filter(|k| !k.is_empty()),
+        embed_open: std::env::var("KEV_EMBED_OPEN").is_ok_and(|v| v == "1"),
         refused: Arc::new(Default::default()),
     };
     Router::new()
