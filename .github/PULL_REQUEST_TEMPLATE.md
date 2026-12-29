@@ -23,9 +23,8 @@ Fixes / Closes # (if applicable)
 Please describe how you verified your changes:
 
 - [ ] Ran standard test suite: `cargo test`
-- [ ] Ran Candle backend tests (if touching inference/model): `cargo test --features candle`
 - [ ] Checked formatting: `cargo fmt --check`
-- [ ] Checked linter: `cargo clippy -- -D warnings` (and `--features candle`)
+- [ ] Checked linter: `cargo clippy -- -D warnings`
 - [ ] Added new unit or integration tests covering the change
 
 ---

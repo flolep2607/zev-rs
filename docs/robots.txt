@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://bhubbard.github.io/zev-rs/sitemap.xml

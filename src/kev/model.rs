@@ -1472,7 +1472,7 @@ pub mod prof {
     }
 
     pub fn pass_done() {
-        if !on() || (PASSES.fetch_add(1, Relaxed) + 1) % 50 != 0 || PRINTING.swap(true, Relaxed) {
+        if !on() || !(PASSES.fetch_add(1, Relaxed) + 1).is_multiple_of(50) || PRINTING.swap(true, Relaxed) {
             return;
         }
         let tot: u64 = NS.iter().map(|n| n.load(Relaxed)).sum::<u64>().max(1);

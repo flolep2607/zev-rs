@@ -22,14 +22,7 @@ All contributors and maintainers are expected to adhere to our [Code of Conduct]
 git clone https://github.com/bhubbard/zev-rs.git
 cd zev-rs
 
-# Build the core library and CLI
 cargo build
-
-# Build with HTTP server support (default feature)
-cargo build --features server
-
-# Build with Candle / CUDA backend support
-cargo build --features candle
 cargo build --features cuda # Requires NVIDIA CUDA toolkit and nvrtc
 ```
 
@@ -37,14 +30,10 @@ cargo build --features cuda # Requires NVIDIA CUDA toolkit and nvrtc
 
 ## Running Tests
 
-`zev-rs` includes comprehensive unit tests, integration tests, and 2,000 synthetic scale test cases. Always verify that tests pass before opening a pull request.
+`zev-rs` has unit tests beside the code. Always verify that tests pass before opening a pull request.
 
 ```bash
-# Run unit and integration tests (2,000+ tests)
 cargo test
-
-# Run tests with Candle backend features enabled
-cargo test --features candle
 
 # Run tests with all compiler warnings treated as errors
 cargo test -- --nocapture
@@ -67,7 +56,6 @@ We enforce strict formatting and linting standards across the codebase.
    We require clean clippy passes with zero warnings:
    ```bash
    cargo clippy -- -D warnings
-   cargo clippy --features candle -- -D warnings
    ```
 
 3. **Error Handling & Reliability:**
@@ -95,7 +83,7 @@ We enforce strict formatting and linting standards across the codebase.
 2. **Make your changes:** Keep changes focused and self-contained. Add unit tests covering any new logic or bug reproduction.
 3. **Verify:**
    - [ ] `cargo fmt --check` passes cleanly.
-   - [ ] `cargo clippy -- -D warnings` and `cargo clippy --features candle -- -D warnings` pass with zero warnings.
+   - [ ] `cargo clippy -- -D warnings` passes with zero warnings.
    - [ ] `cargo test` passes.
 4. **Submit PR:**
    - Fill out the PR template completely.

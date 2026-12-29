@@ -3,7 +3,7 @@
 //! Converts a PyTorch checkpoint archive into standard Safetensors format and JSON metadata.
 //!
 //! Usage:
-//!   cargo run --features candle --bin convert_head -- head.pt out_dir
+//!   cargo run --bin convert_head -- head.pt out_dir
 
 use std::collections::HashMap;
 use std::fs::{self, File};

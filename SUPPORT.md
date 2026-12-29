@@ -30,5 +30,4 @@ If you discover a security vulnerability:
 ## Helpful Resources
 
 - [README.md](README.md): Quick start, benchmarks, and API usage examples.
-- [Architecture & Audit Notes](AUDIT.md): Detailed architectural explanations and evaluation methodology.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Instructions for building from source and contributing.

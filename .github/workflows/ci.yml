@@ -27,14 +27,8 @@ jobs:
       - name: Format Check
         run: cargo fmt --check
 
-      - name: Clippy (Default Features)
-        run: cargo clippy -- -D warnings
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: Clippy (Candle Feature)
-        run: cargo clippy --features candle -- -D warnings
-
-      - name: Run Tests (Default Features)
+      - name: Run Tests
         run: cargo test
-
-      - name: Run Tests (Candle Feature)
-        run: cargo test --features candle --lib
