@@ -74,13 +74,13 @@ __device__ void add_norm_body(const T* x, const T* m, const float* w, T* xo, T* 
     float ss = 0.f;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         const float s = residual(x, m, row + i, scale);
+        if (m) stf(xo, row + i, s);
         ss += s * s;
     }
     ss = block_sum(ss);
     const float r = rsqrtf(ss / H + eps);
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float s = residual(x, m, row + i, scale);
-        if (m) stf(xo, row + i, s);
+        const float s = m ? ldf(xo, row + i) : residual(x, m, row + i, scale);
         const float wi = w ? w[i] : 1.f;
         stf(no, row + i, rounded ? rnd<T>(s * r) * wi : s * r * wi);
     }

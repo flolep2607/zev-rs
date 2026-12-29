@@ -90,10 +90,13 @@ impl PointerHead {
 
 pub fn softmax(z: &[f64]) -> Vec<f64> {
     let m = z.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let e: Vec<f64> = z.iter().map(|v| (v - m).exp()).collect();
+    let mut e: Vec<f64> = z.iter().map(|v| (v - m).exp()).collect();
     let s: f64 = e.iter().sum();
     let norm = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    e.into_iter().map(|v| v / norm).collect()
+    for v in &mut e {
+        *v /= norm;
+    }
+    e
 }
 
 /// Label logits (R-LBL): at each answer slot, h . W[label] over that slot's label tokens, with W the output rows

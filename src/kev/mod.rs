@@ -208,30 +208,28 @@ impl Encoder {
     }
 
     /// kev.model.user_tokens: caller text can never produce delimiter tokens.
-    fn user(&self, text: &str) -> Result<Vec<u32>, String> {
+    fn user(&self, text: &str) -> Result<tokenizers::Encoding, String> {
         let safe = self.forge.replace_all(text, "<¦$1¦>");
-        Ok(self
-            .tok
+        self.tok
             .encode(safe.as_ref(), false)
-            .map_err(|e| e.to_string())?
-            .get_ids()
-            .to_vec())
+            .map_err(|e| e.to_string())
     }
 
     /// kev.model.encode split into rows (rows_of): state ids, one row per question. Positions continue the state.
     pub fn encode(&self, state: &str, qs: &[Question]) -> Result<(Vec<u32>, Vec<RowSpec>), String> {
         let [s_id, q_id, o_id, c_id, d_id] = self.special;
         let st = self.user(state)?;
+        let ids = st.get_ids();
         let mut s = vec![s_id];
-        s.extend_from_slice(&st[..st.len().min(SERVE_MAX_STATE - 1)]);
+        s.extend_from_slice(&ids[..ids.len().min(SERVE_MAX_STATE - 1)]);
         let mut rows = Vec::new();
         for q in qs {
             let mut br = vec![q_id];
-            br.extend(self.user(&q.instr)?);
+            br.extend_from_slice(self.user(&q.instr)?.get_ids());
             let mut opts = Vec::new();
             for o in &q.options {
                 br.push(o_id);
-                br.extend(self.user(o)?);
+                br.extend_from_slice(self.user(o)?.get_ids());
                 br.push(c_id);
                 opts.push(br.len() - 1);
             }
