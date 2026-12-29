@@ -1113,7 +1113,7 @@ mod cu {
             unreachable!()
         };
         let f = func(d, name)?;
-        if name == "gdn_fast_bf16" || name == "gdn_chunk_bf16" {
+        if ["gdn_fast_bf16", "gdn_chunk_bf16", "gdn_seq1_bf16", "gdn_seq2_bf16"].contains(&name) {
             // all of L1 as shared memory: 6 blocks x 14.7 KB is what gives it 24 warps per SM
             f.set_attribute(
                 candle_core::cuda_backend::cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
@@ -1505,6 +1505,15 @@ mod cu {
         static RECURRENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*RECURRENT.get_or_init(|| std::env::var("KEV_GDN_RECURRENT").is_ok_and(|v| v == "1")) {
             for (list, off) in [(&pack.tier0, m.o_t0), (&pack.tier1, m.o_t1)] {
+                let lens = || list.iter().map(|&b| pack.seqs[b as usize].len);
+                let longest = lens().max().unwrap_or(0);
+                // gdn_chunk_bf16 takes the time of the longest sequence, gdn_seq a third of that for each token
+                if longest >= 128 && lens().sum::<usize>() <= 2 * longest {
+                    for &b in list {
+                        gdn_seq(p, [pq, pk, pv, pg, po], &pack.seqs[b as usize], g, lg)?;
+                    }
+                    continue;
+                }
                 launch(
                     p,
                     "gdn_chunk_bf16",
@@ -1558,6 +1567,86 @@ mod cu {
         drop((qn, kn, vo, gate));
         let _ = c;
         Ok(o)
+    }
+
+    /// The gated delta rule over one sequence (gdn_seq1_bf16 + gdn_seq2_bf16), a window at a time: the chunk-local
+    /// products of a window stay in L2 and their size does not grow with the sequence. `bufs`: q, k, v, gates, output.
+    fn gdn_seq(p: &Tensor, bufs: [u64; 5], s: &super::PackSeq, g: &GdnSpec, lg: usize) -> Result<()> {
+        const WINDOW: usize = 1536; // tokens, a multiple of the kernels' 32-token chunk
+        const SMEM: u32 = 4 * (32 * 520 + 8); // GS_D * GS_BUF bf16
+        let [pq, pk, pv, pg, po] = bufs;
+        let (hk, hv, w) = (g.hk, g.hv, s.len.min(WINDOW));
+        let layer = |c: &Option<std::sync::Arc<super::StateCache>>| -> Result<u64> {
+            let rec = opt(c.as_ref().and_then(|c| c.rec.as_ref()))?;
+            Ok(if rec == 0 { 0 } else { rec + (lg * hv * DK * DV * 4) as u64 })
+        };
+        let (mut from, mut to) = (layer(&s.past)?, layer(&s.keep)?);
+        let scratch = if to == 0 && s.len > w {
+            let (t, pt) = out(p, &[hv * DK * DV], DType::F32)?;
+            to = pt;
+            Some(t)
+        } else {
+            None
+        };
+        let row = |c: usize, dt| out(p, &[w, hv, c], dt);
+        let (wt, pw) = row(DK, DType::BF16)?;
+        let (ut, pu) = row(DV, DType::BF16)?;
+        let (pt, pp) = row(32, DType::BF16)?;
+        let (gt, pgl) = row(1, DType::F32)?;
+        let (qt, pqg) = row(DK, DType::BF16)?;
+        let (kt, pkd) = row(DK, DType::BF16)?;
+        for t0 in (0..s.len).step_by(w.max(1)) {
+            let (start, len) = ((s.start + t0) as i64, w.min(s.len - t0));
+            launch(
+                p,
+                "gdn_seq1_bf16",
+                (len.div_ceil(32) as u32, hk as u32, 1),
+                128,
+                0,
+                &[
+                    A::P(pq),
+                    A::P(pk),
+                    A::P(pv),
+                    A::I((hv * DV) as i32),
+                    A::P(pg),
+                    A::L(start),
+                    A::I(len as i32),
+                    A::P(pw),
+                    A::P(pu),
+                    A::P(pp),
+                    A::P(pgl),
+                    A::P(pqg),
+                    A::P(pkd),
+                    A::I(hk as i32),
+                    A::I(hv as i32),
+                ],
+            )?;
+            launch(
+                p,
+                "gdn_seq2_bf16",
+                ((hv * 2) as u32, 1, 1),
+                128,
+                SMEM,
+                &[
+                    A::P(pqg),
+                    A::P(pkd),
+                    A::P(pw),
+                    A::P(pu),
+                    A::P(pp),
+                    A::P(pgl),
+                    A::P(po),
+                    A::L(start),
+                    A::I(len as i32),
+                    A::P(from),
+                    A::P(to),
+                    A::I(hk as i32),
+                    A::I(hv as i32),
+                ],
+            )?;
+            from = to;
+        }
+        drop((wt, ut, pt, gt, qt, kt, scratch));
+        Ok(())
     }
 
     fn conv_tail(p: &Tensor, pack: &Pack, g: &GdnSpec, lg: usize, m: &Meta) -> Result<()> {
@@ -2645,6 +2734,49 @@ mod tests {
             outs.extend([s.k.clone().unwrap(), s.v.clone().unwrap()]);
         }
         Ok(outs)
+    }
+
+    /// One long sequence alone goes through gdn_seq, three copies of it through gdn_chunk_bf16: the same bits, in the
+    /// outputs and in the state, with and without a state to start from.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gdn_seq_is_gdn_chunk() -> Result<()> {
+        let (d, dt, len) = (dev()?, DType::BF16, 1700); // two windows, the last chunk partial
+        let c = case(dt)?;
+        let p = randn(&[len, c.g.ld], dt, 1.0)?.to_device(&d)?;
+        let mv = |t: &Tensor| t.to_device(&d);
+        let (w, a, b) = (mv(&c.conv_w)?, mv(&c.a_neg)?, mv(&c.dt_bias)?);
+        let bits = |t: &Tensor| -> Result<Vec<u32>> { Ok(host(t)?.into_iter().map(f32::to_bits).collect()) };
+        let old = Arc::new(StateCache {
+            len: 7,
+            conv: Some(mv(&c.old[0])?),
+            rec: Some(mv(&c.old[1])?),
+            k: Some(mv(&c.old[2])?),
+            v: Some(mv(&c.old[3])?),
+        });
+        for past in [None, Some(old)] {
+            let mut got = Vec::new();
+            for copies in [1, 3] {
+                let keep = match past {
+                    Some(_) => None,
+                    None => Some(Arc::new(StateCache::alloc(len, &c.cs, dt, &d)?)),
+                };
+                let mut seqs = vec![(len, past.clone(), keep.clone())];
+                for _ in 1..copies {
+                    let keep = keep.as_ref().map(|_| StateCache::alloc(len, &c.cs, dt, &d).map(Arc::new));
+                    seqs.push((len, past.clone(), keep.transpose()?));
+                }
+                let o = conv_gdn(&Tensor::cat(&vec![&p; copies], 0)?, &w, &a, &b, &Pack::new(seqs, &d)?, &c.g, 1)?;
+                let mut v = bits(&o.narrow(0, 0, len)?)?;
+                if let Some(k) = keep {
+                    v.extend(bits(&k.rec.as_ref().unwrap().narrow(0, c.cs.rec, c.cs.rec)?)?);
+                }
+                got.push(v);
+            }
+            assert!(got[0].iter().any(|&x| x << 1 != 0));
+            assert!(got[0] == got[1], "gdn_seq differs from gdn_chunk_bf16");
+        }
+        Ok(())
     }
 
     #[test]

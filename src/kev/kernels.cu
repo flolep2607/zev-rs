@@ -1321,9 +1321,297 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_chunk_bf16(const float*
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// gdn_chunk_bf16 for a pass that is mostly one sequence, bit for bit: that kernel is one block per (sequence, value head),
+// so one sequence leaves most of the card idle. gdn_seq1_bf16 does the chunk-local part of every chunk at once, then
+// gdn_seq2_bf16 runs the state over them, the next chunk arriving by cp.async while one is computed. 1 x 3000 tokens on
+// a 5090: 0.98 -> 0.32 ms. Many sequences fill the card with gdn_chunk_bf16, which is then the faster one.
+// The caller runs a long sequence in windows (start, len; a multiple of GC_C) through the same buffers.
+// gdn_seq1: one block of 4 warps per (chunk, key head), for the key head's HV / HK value heads.
+// ---------------------------------------------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) gdn_seq1_bf16(const float* qn, const float* kn, const bf16* vin, int vld, const float* gate,
+                                                        long start, int len, bf16* Wout, bf16* Uout, bf16* Pout,
+                                                        float* gout, bf16* Qgout, bf16* Kdout, int HK, int HV) {
+    __shared__ __align__(16) bf16 Kb[GC_C * GC_LD], Qb[GC_C * GC_LD], Xb[GC_C * GC_LD], Vb[GC_C * GC_LD], Tb[GC_C * GC_LP], Ps[GC_C * GC_LP];
+    __shared__ float Af[GC_C][GC_C + 1], gl[GC_C], be[GC_C];
+    const int kh = blockIdx.y, G = HV / HK, t0 = blockIdx.x * GC_C, n = min(GC_C, len - t0);
+    const long row0 = start + t0, o0 = t0;  // rows of the pass's inputs, rows of this window's outputs
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int rb = 16 * (w & 1);
+    for (int e = tid; e < GC_C * 32; e += 128) {
+        const int r = e >> 5, c4 = e & 31;
+        const bool ok = r < n;
+        const float4 kk = ok ? *(const float4*)(kn + ((row0 + r) * HK + kh) * DK + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 qq = ok ? *(const float4*)(qn + ((row0 + r) * HK + kh) * DK + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        *(uint2*)(Kb + r * GC_LD + 4 * c4) = make_uint2(pack_bf16(kk.x, kk.y), pack_bf16(kk.z, kk.w));
+        *(uint2*)(Qb + r * GC_LD + 4 * c4) = make_uint2(pack_bf16(qq.x, qq.y), pack_bf16(qq.z, qq.w));
+    }
+    __syncthreads();
+    // K K^T and Q K^T once for the key head: warp w -> rows 16 (w & 1), columns 16 (w >> 1)
+    float kk2[2][4] = {}, qk2[2][4] = {};
+    {
+        const int cb = 16 * (w >> 1);
+#pragma unroll
+        for (int kc = 0; kc < 8; kc++) {
+            unsigned ak[4], aq[4], bb[4];
+            ldsm4(ak, Kb + (rb + (lane & 15)) * GC_LD + 16 * kc + 8 * (lane >> 4));
+            ldsm4(aq, Qb + (rb + (lane & 15)) * GC_LD + 16 * kc + 8 * (lane >> 4));
+            ldsm4(bb, Kb + (cb + (lane & 7) + 8 * (lane >> 4)) * GC_LD + 16 * kc + 8 * ((lane >> 3) & 1));
+            mma16816(kk2[0], ak, bb[0], bb[1]);
+            mma16816(kk2[1], ak, bb[2], bb[3]);
+            mma16816(qk2[0], aq, bb[0], bb[1]);
+            mma16816(qk2[1], aq, bb[2], bb[3]);
+        }
+    }
+    for (int hi = 0; hi < G; hi++) {
+        const int h = kh * G + hi;
+        __syncthreads();  // the previous value head is done with the shared tiles
+        if (tid < GC_C) {
+            const int r = tid;
+            const bool ok = r < n;
+            gl[r] = ok ? logf(fmaxf(gate[2 * ((row0 + r) * HV + h)], 1e-30f)) : 0.f;
+            be[r] = ok ? gate[2 * ((row0 + r) * HV + h) + 1] : 0.f;
+        }
+        for (int e = tid; e < GC_C * 16; e += 128) {
+            const int r = e >> 4, c8 = e & 15;
+            *(uint4*)(Vb + r * GC_LD + 8 * c8) = r < n ? *(const uint4*)(vin + (row0 + r) * vld + h * DV + 8 * c8) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        if (w == 0) {
+            float x = gl[lane];
+            for (int o = 1; o < 32; o <<= 1) {
+                const float y = __shfl_up_sync(FULL, x, o);
+                if (lane >= o) x += y;
+            }
+            gl[lane] = x;
+        }
+        __syncthreads();
+        {
+            const int cb = 16 * (w >> 1);
+#pragma unroll
+            for (int nb = 0; nb < 2; nb++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int r = rb + gid + 8 * (e >> 1), s2 = cb + 8 * nb + 2 * tig + (e & 1);
+                    const float dec = s2 <= r ? expf(gl[r] - gl[s2]) : 0.f;
+                    Af[r][s2] = s2 < r ? be[r] * kk2[nb][e] * dec : 0.f;
+                    Ps[r * GC_LP + s2] = f2bf(qk2[nb][e] * dec);
+                }
+        }
+        __syncthreads();
+        if (w == 0) {  // T = (I + A)^-1 by forward substitution: lane j owns column j, in registers (fully unrolled)
+            const int j = lane;
+            float tc[GC_C];
+#pragma unroll
+            for (int r = 0; r < GC_C; r++) {
+                float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+#pragma unroll
+                for (int s2 = 0; s2 < r; s2++) {
+                    const float t = s2 >= j ? Af[r][s2] * tc[s2] : 0.f;
+                    if ((s2 & 3) == 0) p0 += t; else if ((s2 & 3) == 1) p1 += t; else if ((s2 & 3) == 2) p2 += t; else p3 += t;
+                }
+                tc[r] = r < j ? 0.f : (r == j ? 1.f : -((p0 + p1) + (p2 + p3)));
+            }
+#pragma unroll
+            for (int r = 0; r < GC_C; r++) Tb[r * GC_LP + j] = f2bf(tc[r]);
+        }
+        {  // X = beta gamma K, beta V in place; Q gamma and K gamma_C / gamma straight to global
+            const float gC = gl[n - 1];
+            for (int e = tid; e < GC_C * 32; e += 128) {
+                const int r = e >> 5, c4 = 4 * (e & 31);
+                const float sx = be[r] * expf(gl[r]), sq = expf(gl[r]), sk = expf(gC - gl[r]);
+                float k4[4], q4[4], v4[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    k4[i] = bf2f(Kb[r * GC_LD + c4 + i]);
+                    q4[i] = bf2f(Qb[r * GC_LD + c4 + i]);
+                    v4[i] = bf2f(Vb[r * GC_LD + c4 + i]) * be[r];
+                }
+                *(uint2*)(Xb + r * GC_LD + c4) = make_uint2(pack_bf16(k4[0] * sx, k4[1] * sx), pack_bf16(k4[2] * sx, k4[3] * sx));
+                *(uint2*)(Vb + r * GC_LD + c4) = make_uint2(pack_bf16(v4[0], v4[1]), pack_bf16(v4[2], v4[3]));
+                if (r < n) {
+                    const long o = ((o0 + r) * HV + h) * DK + c4;
+                    *(uint2*)(Qgout + o) = make_uint2(pack_bf16(q4[0] * sq, q4[1] * sq), pack_bf16(q4[2] * sq, q4[3] * sq));
+                    *(uint2*)(Kdout + o) = make_uint2(pack_bf16(k4[0] * sk, k4[1] * sk), pack_bf16(k4[2] * sk, k4[3] * sk));
+                }
+            }
+        }
+        __syncthreads();
+        {  // W = T X, U = T (beta V): warp w -> rows 16 (w & 1), columns 64 (w >> 1) .. + 64
+            const int cb = 64 * (w >> 1);
+            float wa[8][4] = {}, ua[8][4] = {};
+#pragma unroll
+            for (int kc = 0; kc < 2; kc++) {
+                unsigned at[4];
+                ldsm4(at, Tb + (rb + (lane & 15)) * GC_LP + 16 * kc + 8 * (lane >> 4));
+#pragma unroll
+                for (int nb = 0; nb < 8; nb += 2) {
+                    unsigned bk[4], bv[4];
+                    ldsm4t(bk, Xb + (16 * kc + (lane & 15)) * GC_LD + cb + 8 * nb + 8 * (lane >> 4));
+                    ldsm4t(bv, Vb + (16 * kc + (lane & 15)) * GC_LD + cb + 8 * nb + 8 * (lane >> 4));
+                    mma16816(wa[nb], at, bk[0], bk[1]);
+                    mma16816(wa[nb + 1], at, bk[2], bk[3]);
+                    mma16816(ua[nb], at, bv[0], bv[1]);
+                    mma16816(ua[nb + 1], at, bv[2], bv[3]);
+                }
+            }
+            __syncthreads();  // every warp is done reading X / V: stage W into X and U into V
+#pragma unroll
+            for (int nb = 0; nb < 8; nb++)
+#pragma unroll
+                for (int e = 0; e < 4; e += 2) {
+                    const int r = rb + gid + 8 * (e >> 1), c = cb + 8 * nb + 2 * tig;
+                    *(unsigned*)(Xb + r * GC_LD + c) = pack_bf16(wa[nb][e], wa[nb][e + 1]);
+                    *(unsigned*)(Vb + r * GC_LD + c) = pack_bf16(ua[nb][e], ua[nb][e + 1]);
+                }
+        }
+        __syncthreads();
+        for (int e = tid; e < GC_C * 16; e += 128) {
+            const int r = e >> 4, c8 = e & 15;
+            if (r >= n) continue;
+            *(uint4*)(Wout + ((o0 + r) * HV + h) * DK + 8 * c8) = *(const uint4*)(Xb + r * GC_LD + 8 * c8);
+            *(uint4*)(Uout + ((o0 + r) * HV + h) * DV + 8 * c8) = *(const uint4*)(Vb + r * GC_LD + 8 * c8);
+            if (c8 < 4) *(uint4*)(Pout + ((o0 + r) * HV + h) * GC_C + 8 * c8) = *(const uint4*)(Ps + r * GC_LP + 8 * c8);
+        }
+        if (tid < n) gout[(o0 + tid) * HV + h] = gl[tid];
+    }
+}
 
-
-
+// gdn_seq2: grid HV * 8 / GS_W; warp w holds hT = S^T for 16 value columns, as gdn_chunk_bf16 does.
+#define GS_W 4                     // warps per block of gdn_seq2, 16 value columns each
+#define GS_D 2                     // chunks in shared memory: the one computed, the next arriving
+#define GS_LU (16 * GS_W + 8)      // bf16 row stride of the U tile
+#define GS_BUF (GC_C * (3 * GC_LD + GC_LP + GS_LU) + 8)  // bf16 per chunk: W, Q gamma, K gamma_C / gamma, P, U, g_C
+extern "C" __global__ void __launch_bounds__(32 * GS_W) gdn_seq2_bf16(const bf16* Qgin, const bf16* Kdin, const bf16* Win, const bf16* Uin,
+        const bf16* Pin, const float* gin, float* out, long start, int len, const float* s0, float* st, int HK, int HV) {
+    extern __shared__ __align__(16) unsigned char smraw[];
+    const int h = blockIdx.x / (8 / GS_W), vb = 16 * GS_W * (blockIdx.x % (8 / GS_W));
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3, NT = 32 * GS_W;
+    const long soff = (long)h * DK * DV;
+    float hT[16][4];
+#pragma unroll
+    for (int nb = 0; nb < 16; nb++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int dv = vb + 16 * w + gid + 8 * (e >> 1), dk = 8 * nb + 2 * tig + (e & 1);
+            hT[nb][e] = s0 ? s0[soff + (long)dk * DV + dv] : 0.f;
+        }
+    auto load = [&](int t0) {
+        bf16* B = (bf16*)smraw + (t0 / GC_C) % GS_D * GS_BUF;
+        const int n = min(GC_C, len - t0);
+        const uint4 z = make_uint4(0, 0, 0, 0);
+        auto put = [&](bf16* d, const bf16* s, bool ok) { if (ok) cpa16(d, s); else *(uint4*)d = z; };
+        if (n > 0) {
+            for (int e = tid; e < GC_C * 16; e += NT) {
+                const int r = e >> 4, c = 8 * (e & 15);
+                const long src = ((long)(t0 + r) * HV + h) * DK + c;
+                put(B + r * GC_LD + c, Win + src, r < n);
+                put(B + (GC_C + r) * GC_LD + c, Qgin + src, r < n);
+                put(B + (2 * GC_C + r) * GC_LD + c, Kdin + src, r < n);
+            }
+            for (int e = tid; e < GC_C * 4; e += NT) {
+                const int r = e >> 2, c = 8 * (e & 3);
+                put(B + 3 * GC_C * GC_LD + r * GC_LP + c, Pin + ((long)(t0 + r) * HV + h) * GC_C + c, r < n);
+            }
+            for (int e = tid; e < GC_C * 2 * GS_W; e += NT) {
+                const int r = e / (2 * GS_W), c = 8 * (e % (2 * GS_W));
+                put(B + GC_C * (3 * GC_LD + GC_LP) + r * GS_LU + c, Uin + ((long)(t0 + r) * HV + h) * DV + vb + c, r < n);
+            }
+            if (tid == 0)
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((unsigned)__cvta_generic_to_shared(B + GS_BUF - 8)), "l"(gin + (long)(t0 + n - 1) * HV + h));
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    load(0);
+    for (int t0 = 0; t0 < len; t0 += GC_C) {
+        const int n = min(GC_C, len - t0);
+        const long row0 = start + t0;
+        __syncthreads();  // every warp is done with the previous chunk's buffer
+        load(t0 + GC_C);
+        asm volatile("cp.async.wait_group 1;");
+        __syncthreads();
+        const bf16* Wb = (const bf16*)smraw + (t0 / GC_C) % GS_D * GS_BUF;
+        const bf16 *Qg = Wb + GC_C * GC_LD, *Kd = Qg + GC_C * GC_LD, *Pb = Kd + GC_C * GC_LD, *Ub = Pb + GC_C * GC_LP;
+        const float gC = *(const float*)(Wb + GS_BUF - 8);
+        unsigned ha[8][4];
+#pragma unroll
+        for (int kc = 0; kc < 8; kc++) {
+            ha[kc][0] = pack_bf16(hT[2 * kc][0], hT[2 * kc][1]);
+            ha[kc][1] = pack_bf16(hT[2 * kc][2], hT[2 * kc][3]);
+            ha[kc][2] = pack_bf16(hT[2 * kc + 1][0], hT[2 * kc + 1][1]);
+            ha[kc][3] = pack_bf16(hT[2 * kc + 1][2], hT[2 * kc + 1][3]);
+        }
+        float mw[4][4] = {}, o[4][4] = {};
+#pragma unroll
+        for (int kc = 0; kc < 8; kc++)
+#pragma unroll
+            for (int nb = 0; nb < 4; nb += 2) {
+                unsigned bw[4], bq[4];
+                ldsm4(bw, Wb + (8 * nb + (lane & 7) + 8 * (lane >> 4)) * GC_LD + 16 * kc + 8 * ((lane >> 3) & 1));
+                ldsm4(bq, Qg + (8 * nb + (lane & 7) + 8 * (lane >> 4)) * GC_LD + 16 * kc + 8 * ((lane >> 3) & 1));
+                mma16816(mw[nb], ha[kc], bw[0], bw[1]);
+                mma16816(mw[nb + 1], ha[kc], bw[2], bw[3]);
+                mma16816(o[nb], ha[kc], bq[0], bq[1]);
+                mma16816(o[nb + 1], ha[kc], bq[2], bq[3]);
+            }
+        // V_new^T = U^T - hT W^T, then as bf16 A fragments over the chunk (2 k-steps)
+        float vn[4][4];
+#pragma unroll
+        for (int nb = 0; nb < 4; nb++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int dv = 16 * w + gid + 8 * (e >> 1), c = 8 * nb + 2 * tig + (e & 1);
+                vn[nb][e] = bf2f(Ub[c * GS_LU + dv]) - mw[nb][e];
+            }
+        unsigned va[2][4];
+#pragma unroll
+        for (int kc = 0; kc < 2; kc++) {
+            va[kc][0] = pack_bf16(vn[2 * kc][0], vn[2 * kc][1]);
+            va[kc][1] = pack_bf16(vn[2 * kc][2], vn[2 * kc][3]);
+            va[kc][2] = pack_bf16(vn[2 * kc + 1][0], vn[2 * kc + 1][1]);
+            va[kc][3] = pack_bf16(vn[2 * kc + 1][2], vn[2 * kc + 1][3]);
+        }
+#pragma unroll
+        for (int kc = 0; kc < 2; kc++)
+#pragma unroll
+            for (int nb = 0; nb < 4; nb += 2) {
+                unsigned bp[4];
+                ldsm4(bp, Pb + (8 * nb + (lane & 7) + 8 * (lane >> 4)) * GC_LP + 16 * kc + 8 * ((lane >> 3) & 1));
+                mma16816(o[nb], va[kc], bp[0], bp[1]);
+                mma16816(o[nb + 1], va[kc], bp[2], bp[3]);
+            }
+#pragma unroll
+        for (int nb = 0; nb < 4; nb++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int dv = vb + 16 * w + gid + 8 * (e >> 1), c = 8 * nb + 2 * tig + (e & 1);
+                if (c < n) out[((row0 + c) * HV + h) * DV + dv] = o[nb][e];
+            }
+        const float gamC = expf(gC);
+#pragma unroll
+        for (int nb = 0; nb < 16; nb++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) hT[nb][e] *= gamC;
+#pragma unroll
+        for (int kc = 0; kc < 2; kc++)
+#pragma unroll
+            for (int nb = 0; nb < 16; nb += 2) {
+                unsigned bk[4];
+                ldsm4t(bk, Kd + (16 * kc + (lane & 15)) * GC_LD + 8 * nb + 8 * (lane >> 4));
+                mma16816(hT[nb], va[kc], bk[0], bk[1]);
+                mma16816(hT[nb + 1], va[kc], bk[2], bk[3]);
+            }
+    }
+    if (st) {
+#pragma unroll
+        for (int nb = 0; nb < 16; nb++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int dv = vb + 16 * w + gid + 8 * (e >> 1), dk = 8 * nb + 2 * tig + (e & 1);
+                st[soff + (long)dk * DV + dv] = hT[nb][e];
+            }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Tensor-core attention in llama.cpp's precision (fattn-mma-f16.cuh on Turing/Ampere): Q (times the scale, in f16),
